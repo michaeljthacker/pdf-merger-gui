@@ -5,9 +5,11 @@ import sys
 import tempfile
 import threading
 import tkinter as tk
+from collections import Counter
 from tkinter import filedialog, messagebox, ttk
 
-from pypdf import PdfReader, PdfWriter
+from pypdf import PdfReader, PdfWriter, Transformation
+from pypdf.generic import ContentStream, FloatObject, NameObject, RectangleObject
 
 APP_TITLE = "Simple PDF Merger"
 
@@ -24,13 +26,128 @@ def open_pdf(path):
     return reader
 
 
-def merge_files(paths, output_path):
-    """Merge `paths` (in order) into `output_path`, writing atomically."""
+# Page-size options shown in the UI. Fixed sizes are (short side, long side)
+# in PDF points (1/72 inch).
+SIZE_KEEP = "Keep original page sizes"
+SIZE_COMMON = "Match the most common page size"
+SIZE_FIRST = "Match the first page"
+FIXED_SIZES = {
+    "US Letter (8.5 × 11 in)": (612, 792),
+    "US Legal (8.5 × 14 in)": (612, 1008),
+    "A4 (210 × 297 mm)": (595.28, 841.89),
+}
+SIZE_OPTIONS = [SIZE_COMMON, SIZE_FIRST, *FIXED_SIZES, SIZE_KEEP]
+SIZE_DEFAULT = SIZE_COMMON
+SIZE_TOLERANCE = 1.0  # points; pages this close to the target are left alone
+
+
+def _visible_size(page):
+    """Width/height of a page as displayed (crop box, after /Rotate)."""
+    box = page.cropbox
+    w, h = float(box.width), float(box.height)
+    if page.rotation % 180:
+        w, h = h, w
+    return w, h
+
+
+def _short_long(w, h):
+    return (min(w, h), max(w, h))
+
+
+def _target_size(pages, mode):
+    """Return (short, long) target size for `mode`, or None to keep sizes."""
+    if mode in FIXED_SIZES:
+        return FIXED_SIZES[mode]
+    if mode == SIZE_FIRST:
+        return _short_long(*_visible_size(pages[0]))
+    if mode == SIZE_COMMON:
+        # Most common size wins; ties go to whichever appears first.
+        counts = Counter(
+            tuple(round(v) for v in _short_long(*_visible_size(p))) for p in pages
+        )
+        return counts.most_common(1)[0][0]
+    return None
+
+
+def _fit_page(page, short, long_):
+    """Scale `page` (keeping its aspect ratio and orientation) to fit, centred,
+    on a page of the target size. Returns True if the page was changed."""
+    w, h = _visible_size(page)
+    tw, th = (long_, short) if w > h else (short, long_)
+    if abs(w - tw) <= SIZE_TOLERANCE and abs(h - th) <= SIZE_TOLERANCE:
+        return False
+
+    if page.rotation % 360:
+        page.transfer_rotation_to_content()
+    box = page.cropbox
+    x0, y0 = float(box.left), float(box.bottom)
+    w, h = float(box.width), float(box.height)
+    scale = min(tw / w, th / h)
+    dx, dy = (tw - w * scale) / 2, (th - h * scale) / 2
+    ctm = Transformation().translate(-x0, -y0).scale(scale, scale).translate(dx, dy)
+
+    contents = page.get_contents()
+    if contents is not None:
+        stream = ContentStream(contents, page.pdf)
+        # Clip to the original visible area so nothing hidden outside the old
+        # crop box shows up in the new margins.
+        stream.operations = [
+            ([], b"q"),
+            ([FloatObject(v) for v in ctm.ctm], b"cm"),
+            ([FloatObject(v) for v in (x0, y0, w, h)], b"re"),
+            ([], b"W"),
+            ([], b"n"),
+            *stream.operations,
+            ([], b"Q"),
+        ]
+        page.replace_contents(stream)
+
+    # Keep links / form fields lined up with the scaled content.
+    for annot in page.get("/Annots") or []:
+        annot = annot.get_object()
+        if "/Rect" in annot:
+            r = RectangleObject(annot["/Rect"])
+            (ax, ay) = ctm.apply_on((float(r.left), float(r.bottom)))
+            (bx, by) = ctm.apply_on((float(r.right), float(r.top)))
+            annot[NameObject("/Rect")] = RectangleObject((ax, ay, bx, by))
+
+    new_box = RectangleObject((0, 0, tw, th))
+    page.mediabox = new_box
+    page.cropbox = new_box
+    for name in ("/TrimBox", "/BleedBox", "/ArtBox"):
+        if name in page:
+            page[NameObject(name)] = new_box
+    return True
+
+
+def normalize_page_sizes(writer, mode):
+    """Resize pages per `mode`. Returns (pages_resized, target_or_None)."""
+    pages = list(writer.pages)
+    target = _target_size(pages, mode) if pages else None
+    if target is None:
+        return 0, None
+    resized = sum(_fit_page(page, *target) for page in pages)
+    return resized, target
+
+
+def describe_size(short, long_):
+    for name, (s, l) in FIXED_SIZES.items():
+        if abs(s - short) <= SIZE_TOLERANCE and abs(l - long_) <= SIZE_TOLERANCE:
+            return name
+    return f"{short / 72:.2f} × {long_ / 72:.2f} in"
+
+
+def merge_files(paths, output_path, size_mode=SIZE_KEEP):
+    """Merge `paths` (in order) into `output_path`, writing atomically.
+
+    Returns (pages_resized, target_size_or_None)."""
     writer = PdfWriter()
     try:
         for path in paths:
             # append() keeps bookmarks/links, unlike copying pages one by one.
             writer.append(open_pdf(path))
+
+        size_result = normalize_page_sizes(writer, size_mode)
 
         out_dir = os.path.dirname(os.path.abspath(output_path))
         fd, tmp_path = tempfile.mkstemp(suffix=".pdf", dir=out_dir)
@@ -44,6 +161,7 @@ def merge_files(paths, output_path):
             raise
     finally:
         writer.close()
+    return size_result
 
 
 class PdfMergerApp:
@@ -117,6 +235,21 @@ class PdfMergerApp:
         )
         hint.pack(fill=tk.X)
 
+        size_row = ttk.Frame(outer)
+        size_row.pack(fill=tk.X, pady=(8, 0))
+        ttk.Label(size_row, text="Page size:").pack(side=tk.LEFT)
+        self.size_mode = tk.StringVar(value=SIZE_DEFAULT)
+        self.size_combo = ttk.Combobox(
+            size_row, textvariable=self.size_mode, values=SIZE_OPTIONS,
+            state="readonly", width=34,
+        )
+        self.size_combo.pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Label(
+            size_row,
+            text="Pages are scaled to fit without stretching; landscape pages stay landscape.",
+            foreground="gray",
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
         bottom = ttk.Frame(outer)
         bottom.pack(fill=tk.X, pady=(8, 0))
         self.status = ttk.Label(bottom, text="")
@@ -154,6 +287,7 @@ class PdfMergerApp:
         for btn in (self.btn_top, self.btn_up, self.btn_down, self.btn_bottom):
             self._set_state(btn, idle and has_sel and count > 1)
         self._set_state(self.btn_merge, idle and count >= 2)
+        self.size_combo.state(["readonly", "!disabled"] if idle else ["disabled"])
 
     @staticmethod
     def _set_state(widget, enabled):
@@ -327,10 +461,11 @@ class PdfMergerApp:
         self._refresh_buttons_only()
 
         result = {}
+        size_mode = self.size_mode.get()
 
         def worker():
             try:
-                merge_files(paths, output_path)
+                result["resized"] = merge_files(paths, output_path, size_mode)
             except Exception as exc:  # reported back on the UI thread
                 result["error"] = exc
 
@@ -354,7 +489,14 @@ class PdfMergerApp:
             messagebox.showerror("Merge failed", f"Couldn't merge the PDFs:\n\n{result['error']}")
             return
         self.last_dir = os.path.dirname(output_path)
-        if messagebox.askyesno("Success", f"Merged PDF saved to:\n{output_path}\n\nOpen it now?"):
+        message = f"Merged PDF saved to:\n{output_path}"
+        resized, target = result["resized"]
+        if resized:
+            message += (
+                f"\n\n{resized} page{'s were' if resized != 1 else ' was'} scaled to "
+                f"{describe_size(*target)}."
+            )
+        if messagebox.askyesno("Success", message + "\n\nOpen it now?"):
             self._open_file(output_path)
 
     @staticmethod
