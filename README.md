@@ -4,9 +4,12 @@ A simple drag-and-click desktop app for merging PDF files. Built with Python and
 
 ## 🔧 Features
 
-- Merge multiple PDFs into one
-- Clean and simple interface
-- One-click save
+- Merge multiple PDFs into one (bookmarks are preserved)
+- Add files in batches, remove individual files, or clear the list
+- Re-order files before merging: drag and drop, Up/Down/Top/Bottom buttons, Alt+↑/↓, or Sort A–Z
+- Shows the page count for each file and the total
+- Skips unreadable or password-protected PDFs with a clear warning
+- Option to open the merged PDF right after saving
 
 ## 🖥️ How to Use
 
